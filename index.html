@@ -424,7 +424,33 @@
 
   <script>
     // ===============================
-    // 1. 학생 데이터 정의 (네가 준 목록 전부)
+    // 0. Firebase 초기화
+    // ===============================
+    // Firebase 콘솔에서 복사한 설정으로 교체
+    const firebaseConfig = {
+      apiKey: "AIzaSyDVBigielXcGnGYfr3yhNYOU4AumLb7JMo",
+      authDomain: "data-11f2b.firebaseapp.com",
+      projectId: "data-11f2b",
+      storageBucket: "data-11f2b.firebasestorage.app",
+      messagingSenderId: "732958589368",
+      appId: "1:732958589368:web:d3261ffe87e445f3c40f4d",
+      measurementId: "G-YS5L9VX129"
+    };
+
+    let db = null;
+    try {
+      firebase.initializeApp(firebaseConfig);
+      db = firebase.firestore();
+      console.log("Firebase initialized");
+    } catch (e) {
+      console.log("Firebase init error (config 확인 필요):", e);
+    }
+
+    // 날짜 단위 출결 관리 (오늘 날짜 기준)
+    const currentDate = new Date().toISOString().slice(0, 10); // "2025-12-03" 형태
+
+    // ===============================
+    // 1. 학생 데이터 (RAW_STUDENTS)
     // ===============================
     const RAW_STUDENTS = [
       ["30101","김가은"],
@@ -599,26 +625,19 @@
       ["30724","한준서"]
     ];
 
-    // 학번에서 학년/반/번호 추출
     const STUDENTS = RAW_STUDENTS.map(([id, name]) => {
       const s = String(id).padStart(5, "0");
       const grade = parseInt(s.substring(0, 1), 10);
       const cls = parseInt(s.substring(1, 3), 10);
       const num = parseInt(s.substring(3, 5), 10);
-      return {
-        id: s,
-        grade,
-        class: cls,
-        number: num,
-        name
-      };
+      return { id: s, grade, class: cls, number: num, name };
     });
 
-    // 출결 상태 저장용 (id -> 'present' | 'late' | 'absent')
-    const attendanceMap = {};
+    // 출결 상태 저장 (메모리 + Firebase 동기)
+    const attendanceMap = {}; // id -> "present"|"late"|"absent"
 
     // ===============================
-    // 2. DOM 요소 캐시
+    // 2. DOM 요소
     // ===============================
     const gradeSelect = document.getElementById("gradeSelect");
     const classSelect = document.getElementById("classSelect");
@@ -632,14 +651,72 @@
 
     let currentGrade = "";
     let currentClass = "";
+    let unsubscribeGradeListener = null;
 
     // ===============================
-    // 3. 초기화: 학년 / 반 옵션 채우기
+    // 3. Firebase 실시간 구독 (학년 단위)
+    // ===============================
+    function subscribeGradeAttendance() {
+      if (!db) return; // Firebase 설정 안 했을 때 안전장치
+
+      // 기존 리스너 해제
+      if (unsubscribeGradeListener) {
+        unsubscribeGradeListener();
+        unsubscribeGradeListener = null;
+      }
+
+      if (!currentGrade) return;
+
+      unsubscribeGradeListener = db
+        .collection("attendance")
+        .doc(currentDate)
+        .collection("records")
+        .where("grade", "==", Number(currentGrade))
+        .onSnapshot((snapshot) => {
+          snapshot.docChanges().forEach((change) => {
+            const data = change.doc.data();
+            attendanceMap[data.studentId] = data.status;
+          });
+
+          // 현재 선택 상태에 맞게 화면 갱신
+          if (currentClass && currentClass !== "ALL") {
+            renderStudents();
+          }
+          refreshSummaryForSelection();
+        });
+    }
+
+    function saveAttendanceToFirestore(studentId, status) {
+      if (!db) return;
+      const stu = STUDENTS.find((s) => s.id === studentId);
+      if (!stu) return;
+
+      const docId = `${stu.grade}-${stu.class}-${stu.id}`;
+
+      db.collection("attendance")
+        .doc(currentDate)
+        .collection("records")
+        .doc(docId)
+        .set(
+          {
+            grade: stu.grade,
+            class: stu.class,
+            studentId: stu.id,
+            name: stu.name,
+            status: status,
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+          },
+          { merge: true }
+        );
+    }
+
+    // ===============================
+    // 4. 학년/반 셀렉트 초기화
     // ===============================
     function initSelectors() {
-      const grades = Array.from(
-        new Set(STUDENTS.map((s) => s.grade))
-      ).sort((a, b) => a - b);
+      const grades = Array.from(new Set(STUDENTS.map((s) => s.grade))).sort(
+        (a, b) => a - b
+      );
 
       grades.forEach((g) => {
         const opt = document.createElement("option");
@@ -655,7 +732,9 @@
     function handleGradeChange() {
       currentGrade = gradeSelect.value;
       currentClass = "";
-      classSelect.innerHTML = '<option value="">반 선택</option>';
+      classSelect.innerHTML = `
+        <option value="">반 선택</option>
+      `;
 
       if (!currentGrade) {
         classSelect.disabled = true;
@@ -663,15 +742,25 @@
         infoTextEl.textContent =
           "학년과 반을 선택하면, 해당 반의 학생 목록이 카드 형식으로 표시됩니다.";
         updateSummary([]);
+        if (unsubscribeGradeListener) {
+          unsubscribeGradeListener();
+          unsubscribeGradeListener = null;
+        }
         return;
       }
 
+      // "전체" 옵션 + 실제 반 목록
       const classSet = new Set(
         STUDENTS.filter((s) => String(s.grade) === String(currentGrade)).map(
           (s) => s.class
         )
       );
       const classes = Array.from(classSet).sort((a, b) => a - b);
+
+      const allOpt = document.createElement("option");
+      allOpt.value = "ALL";
+      allOpt.textContent = "전체";
+      classSelect.appendChild(allOpt);
 
       classes.forEach((c) => {
         const opt = document.createElement("option");
@@ -682,33 +771,51 @@
 
       classSelect.disabled = false;
       studentListEl.innerHTML = "";
-      infoTextEl.textContent = "반을 선택해 주세요.";
+      infoTextEl.textContent = "반 또는 전체를 선택해 주세요.";
       updateSummary([]);
+
+      // 이 학년에 대한 Firebase 실시간 구독 시작
+      subscribeGradeAttendance();
     }
 
     function handleClassChange() {
       currentClass = classSelect.value;
       renderStudents();
+      refreshSummaryForSelection();
     }
 
     // ===============================
-    // 4. 학생 목록 렌더링
+    // 5. 학생 목록 렌더링
     // ===============================
     function renderStudents() {
-      if (!currentGrade || !currentClass) {
+      if (!currentGrade) {
         studentListEl.innerHTML = "";
-        infoTextEl.textContent = "학년과 반을 모두 선택해 주세요.";
+        infoTextEl.textContent = "학년을 먼저 선택해 주세요.";
         updateSummary([]);
         return;
       }
 
-      const list = STUDENTS
-        .filter(
-          (s) =>
-            String(s.grade) === String(currentGrade) &&
-            String(s.class) === String(currentClass)
-        )
-        .sort((a, b) => a.number - b.number);
+      if (!currentClass) {
+        studentListEl.innerHTML = "";
+        infoTextEl.textContent = "반 또는 전체를 선택해 주세요.";
+        updateSummary([]);
+        return;
+      }
+
+      // "전체" 모드: 카드 없이 집계만
+      if (currentClass === "ALL") {
+        studentListEl.innerHTML =
+          '<div class="no-class-selected">전체를 선택하면 학생 카드 대신, 아래 요약 영역에 학년 전체 출결 현황만 표시됩니다.</div>';
+        infoTextEl.textContent = `${currentGrade}학년 전체 출결 현황입니다.`;
+        return;
+      }
+
+      // 특정 반만 렌더링
+      const list = STUDENTS.filter(
+        (s) =>
+          String(s.grade) === String(currentGrade) &&
+          String(s.class) === String(currentClass)
+      ).sort((a, b) => a.number - b.number);
 
       studentListEl.innerHTML = "";
 
@@ -762,7 +869,7 @@
         const statuses = [
           { key: "present", label: "출석" },
           { key: "late", label: "지각" },
-          { key: "absent", label: "결석" },
+          { key: "absent", label: "결석" }
         ];
 
         statuses.forEach((st) => {
@@ -780,7 +887,6 @@
 
           btn.appendChild(dot);
           btn.appendChild(text);
-
           btnRow.appendChild(btn);
         });
 
@@ -789,18 +895,18 @@
         wrapper.appendChild(card);
         studentListEl.appendChild(wrapper);
 
-        // 기존에 선택된 상태가 있으면 반영
         const prevStatus = attendanceMap[student.id];
         if (prevStatus) {
           applyStatusToCard(student.id, prevStatus);
         }
       });
 
-      updateSummary(list);
+      const listForSummary = list;
+      updateSummary(listForSummary);
     }
 
     // ===============================
-    // 5. 상태 버튼 클릭 처리 (이벤트 위임)
+    // 6. 상태 버튼 클릭 처리
     // ===============================
     function handleStatusButtonClick(e) {
       const btn = e.target.closest(".status-btn");
@@ -812,18 +918,18 @@
 
       attendanceMap[studentId] = status;
       applyStatusToCard(studentId, status);
-      refreshSummaryForCurrentClass();
+      saveAttendanceToFirestore(studentId, status);
+      refreshSummaryForSelection();
     }
 
-    // 특정 학생 카드에 상태 반영
     function applyStatusToCard(studentId, status) {
-      const card = studentListEl.querySelector(`.student-card[data-id="${studentId}"]`);
+      const card = studentListEl.querySelector(
+        `.student-card[data-id="${studentId}"]`
+      );
       if (!card) return;
 
-      // processed 표시
       card.classList.add("processed");
 
-      // 뱃지 업데이트
       const badge = card.querySelector(".status-badge");
       if (badge) {
         badge.classList.remove("empty", "present", "late", "absent");
@@ -839,7 +945,6 @@
         }
       }
 
-      // 버튼 active 상태 업데이트
       const buttons = card.querySelectorAll(".status-btn");
       buttons.forEach((b) => {
         if (b.dataset.status === status) {
@@ -851,7 +956,7 @@
     }
 
     // ===============================
-    // 6. 요약 집계 갱신
+    // 7. 요약 집계
     // ===============================
     function updateSummary(studentList) {
       const total = studentList.length;
@@ -872,21 +977,22 @@
       summaryAbsentEl.textContent = absent;
     }
 
-    function refreshSummaryForCurrentClass() {
-      if (!currentGrade || !currentClass) {
+    // 현재 선택(학년 + 반/전체)에 맞춰 요약 집계
+    function refreshSummaryForSelection() {
+      if (!currentGrade) {
         updateSummary([]);
         return;
       }
-      const list = STUDENTS.filter(
-        (s) =>
-          String(s.grade) === String(currentGrade) &&
-          String(s.class) === String(currentClass)
-      );
+      const list = STUDENTS.filter((s) => {
+        if (String(s.grade) !== String(currentGrade)) return false;
+        if (!currentClass || currentClass === "ALL") return true;
+        return String(s.class) === String(currentClass);
+      });
       updateSummary(list);
     }
 
     // ===============================
-    // 7. 초기 실행
+    // 8. 초기 실행
     // ===============================
     studentListEl.addEventListener("click", handleStatusButtonClick);
     initSelectors();
